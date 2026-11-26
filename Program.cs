@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Media;
 
 namespace AI_Arduino_Robot
 {
@@ -23,52 +24,51 @@ namespace AI_Arduino_Robot
             }
             client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
 
-            var ChatRequest = new
+            while (true)
             {
-                messages = new[]
+                Console.Write("Prompt:");
+                string UserPrompt = Console.ReadLine();
+
+                var ChatRequest = new
+                {
+                    messages = new[]
                     {
                         new
                         {
                             role = "user",
-                            content = "قول قصه قصيره لتجربت الtts"
+                            content = UserPrompt
 
                         }
                     },
-                model = "openai/gpt-oss-120b"
-            };
+                    model = "openai/gpt-oss-120b"
+                };
 
-            
-            /*
-            HttpResponseMessage ModelsResponse = await client.GetAsync("https://api.groq.com/openai/v1/models");
-            ModelsResponse.EnsureSuccessStatusCode();
-            Console.WriteLine(await ModelsResponse.Content.ReadAsStringAsync());
-            */
+                HttpResponseMessage ChatResponse = await client.PostAsJsonAsync("https://api.groq.com/openai/v1/chat/completions", ChatRequest);
+                ChatResponse.EnsureSuccessStatusCode();
 
-            HttpResponseMessage ChatResponse = await client.PostAsJsonAsync("https://api.groq.com/openai/v1/chat/completions", ChatRequest);
-            ChatResponse.EnsureSuccessStatusCode();
+                using JsonDocument doc = JsonDocument.Parse(await ChatResponse.Content.ReadAsStringAsync());
+                string? content = doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
+                Console.WriteLine(content);
 
-            using JsonDocument doc = JsonDocument.Parse(await ChatResponse.Content.ReadAsStringAsync());
-            string? content = doc.RootElement.GetProperty("choices")[0].GetProperty("message").GetProperty("content").GetString();
-
-            var VoiceRequest = new
-            {
-                model = "canopylabs/orpheus-arabic-saudi",
-                input = content,
-                voice = "abdullah",
-                response_format = "wav"
-            };
-
-
-            HttpResponseMessage VoiceResponse = await client.PostAsJsonAsync("https://api.groq.com/openai/v1/audio/speech", VoiceRequest);
-
-            if (!VoiceResponse.IsSuccessStatusCode)
-            {
-                string errorDetails = await VoiceResponse.Content.ReadAsStringAsync();
-                Console.WriteLine($"Error {(int)VoiceResponse.StatusCode}: {errorDetails}");
-                return;
+                var VoiceRequest = new
+                {
+                    model = "canopylabs/orpheus-v1-english",
+                    input = content,
+                    voice = "austin",
+                    response_format = "wav"
+                };
+                HttpResponseMessage VoiceResponse = await client.PostAsJsonAsync("https://api.groq.com/openai/v1/audio/speech", VoiceRequest);
+                if (!VoiceResponse.IsSuccessStatusCode)
+                {
+                    string errorDetails = await VoiceResponse.Content.ReadAsStringAsync();
+                    Console.WriteLine($"Error {(int)VoiceResponse.StatusCode}: {errorDetails}");
+                    return;
+                }
+                File.WriteAllBytes("output.wav", await VoiceResponse.Content.ReadAsByteArrayAsync());
+                
+                SoundPlayer player = new SoundPlayer("output.wav");
+                player.Play();
             }
-
-            File.WriteAllBytes("output.wav", await VoiceResponse.Content.ReadAsByteArrayAsync());
         }
     }
 }
