@@ -1,0 +1,7 @@
+{
+  "name": "سطاح",
+  "model": "openai/gpt-oss-120b",
+  "tts": true,
+  "streaming": true,
+  "messages": []
+}
