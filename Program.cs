@@ -1,22 +1,25 @@
-﻿using System.Media;
-using System.Net.Http.Headers;
+﻿using NAudio.Wave;
+using System.Media;
 using System.Net.Http.Json;
+using System.Reflection;
 using System.Speech.Synthesis;
-using System.Text;
-using System.Text.Json;
-using System.Text.Json.Serialization;
-using static AI_Arduino_Robot.SystemPrompt;
+using static AI_Arduino_Robot.Init;
+using static AI_Arduino_Robot.MessagesSystem;
+using static AI_Arduino_Robot.RequestChatSystem;
 
 namespace AI_Arduino_Robot
 {
     class Program
     {
-        private static readonly HttpClient _client = new() { Timeout = TimeSpan.FromMinutes(2) };
-        private static string? _ApiKey;
-        private static readonly string _ConfigFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AI_Config.Json");
-        private static SoundPlayer? _Player;
+        //todo: make a system to add your own System Prompt with the feature to include variables from the config like the name
+        //todo: make a system to give more info to what happend for the ai like just started the program
+
+        public static string? _ApiKey;
+        public static readonly HttpClient _client = new() { Timeout = TimeSpan.FromMinutes(2) };
+        public static readonly string _ConfigFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AI_Config.Json");
+        public static readonly string _MemoryFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AI_Memory.Json");
+        public static readonly string _SystemPromptFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "AI_System_Prompt.Json");
         public static AI_Config? _AiConfig;
-        public static List<ChatMessage>? Messages;
 
         static async Task Main(string[] args)
         {
@@ -29,208 +32,129 @@ namespace AI_Arduino_Robot
                 if (string.IsNullOrWhiteSpace(UserPrompt)) continue;
 
                 if (_AiConfig!.IsTTSEnabled)
-                {
-                    _Player?.Stop();
-                    _Player?.Dispose();
-                }
+                    AudioPlayer.StopSound();
 
                 AddMessage("user", $"[{DateTime.Now}] {UserPrompt}");
 
-                var ChatRequest = new
+                var Request = new
                 {
                     messages = Messages,
-                    model = "openai/gpt-oss-120b",
-                    stream = true
+                    model = _AiConfig.Model,
+                    stream = _AiConfig.Streaming
                 };
 
-                using HttpResponseMessage ChatResponse = await _client.SendAsync(
-                    new HttpRequestMessage(HttpMethod.Post, "https://api.groq.com/openai/v1/chat/completions")
-                    {
-                        Content = JsonContent.Create(ChatRequest)
-                    },
-                    HttpCompletionOption.ResponseHeadersRead
-                );
-                if (!ChatResponse.IsSuccessStatusCode)
+                var (Reasoning, Response, IsStatusCodeSuccess, StatusCode) = ("", "", true, "");
+
+                if (_AiConfig.Streaming)
                 {
-                    Console.WriteLine(ChatResponse.StatusCode);
-                    Console.WriteLine(ChatResponse.Content.Headers);
-                    Console.Clear();
+                    (Reasoning, Response, IsStatusCodeSuccess, StatusCode) = await SendChatRequestWithStreamingAsync(Request);
+                }
+                else
+                {
+                    (Reasoning, Response, IsStatusCodeSuccess, StatusCode) = await SendChatRequestAsync(Request);
+                }
+
+                if (!IsStatusCodeSuccess)
+                {
+                    if (StatusCode == "TooManyRequests")
+                    {
+                        Console.WriteLine("خطأ برمجي: انتظر قليلن انت ارسلت طلبات كثيره");
+                    }
+                    AddMessage("assistant", StatusCode);
                     continue;
                 }
-                using Stream stream = await ChatResponse.Content.ReadAsStreamAsync();
-                using StreamReader reader = new(stream);
 
-                string FullReasoning = "";
-                string FullResponse = "";
-                bool IsFinishedReasoning = false;
-
-                while (true)
-                {
-                    string? JsonLine = await reader.ReadLineAsync();
-                    if (JsonLine == "data: [DONE]")
-                    {
-                        break;
-                    }
-                    if (string.IsNullOrWhiteSpace(JsonLine))
-                    {
-                        continue;
-                    }
-                    using JsonDocument doc = JsonDocument.Parse(JsonLine.Substring(6).Trim());
-                    StreamChunk? chunk = doc.RootElement.GetProperty("choices")[0].GetProperty("delta").Deserialize<StreamChunk>();
-                    if (!string.IsNullOrWhiteSpace(chunk?.Reasoning))
-                    {
-                        FullReasoning += chunk.Reasoning;
-                        Console.ForegroundColor = ConsoleColor.Blue;
-                        Console.Write(chunk.Reasoning);
-                    }
-                    if (!string.IsNullOrWhiteSpace(chunk?.Content))
-                    {
-                        if (string.IsNullOrWhiteSpace(chunk?.Reasoning) && string.IsNullOrWhiteSpace(chunk?.Channel) && !IsFinishedReasoning)
-                        {
-                            IsFinishedReasoning = true;
-                            Console.WriteLine("\n\n");
-                        }
-                        FullResponse += chunk?.Content;
-                        Console.ForegroundColor = ConsoleColor.White;
-                        Console.Write(chunk?.Content);
-                    }
-                }
-                AddMessage("assistant", $"Reasoning:{FullReasoning} | Response:{FullResponse}");
+                AddMessage("assistant", Response!);
 
                 if (_AiConfig!.IsTTSEnabled)
                 {
-                    using (SpeechSynthesizer synth = new SpeechSynthesizer())
+                    SpeakAsync(Response!);
+                }
+            }
+        }
+
+        public static async Task SpeakAsync(string response)
+        {
+            string safeInput = response.Length > 200 ? response[..200] : response;
+
+            var ttsPayload = new
+            {
+                model = "canopylabs/orpheus-arabic-saudi",
+                input = safeInput,
+                voice = "sultan",
+                response_format = "wav"
+            };
+
+            var request = new HttpRequestMessage(HttpMethod.Post, "https://api.groq.com/openai/v1/audio/speech")
+            {
+                Content = JsonContent.Create(ttsPayload)
+            };
+
+            HttpResponseMessage ttsResponse = await _client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead);
+            ttsResponse.EnsureSuccessStatusCode();
+
+            Stream networkStream = await ttsResponse.Content.ReadAsStreamAsync();
+
+            // 1. Read 44-byte WAV header
+            byte[] wavHeader = new byte[44];
+            await networkStream.ReadExactlyAsync(wavHeader);
+
+            int sampleRate = BitConverter.ToInt32(wavHeader, 24);
+            short channels = BitConverter.ToInt16(wavHeader, 22);
+            short bitsPerSample = BitConverter.ToInt16(wavHeader, 34);
+
+            // 2. 2 MB buffer fits an entire 200-char WAV clip with zero Task.Delay throttling
+            var waveFormat = new WaveFormat(sampleRate, bitsPerSample, channels);
+            var buffer = new BufferedWaveProvider(waveFormat)
+            {
+                DiscardOnBufferOverflow = false,
+                ReadFully = true
+            };
+
+            // 3. Parameterless WaveOut uses background event callbacks out of the box
+            var waveOut = new WaveOut
+            {
+                BufferMilliseconds = 30,
+                NumberOfBuffers = 2
+            };
+            waveOut.Init(buffer);
+            waveOut.PlaybackStopped += (s, e) => _ = Task.Run(() => waveOut.Dispose());
+
+            // 4. Grab the first 4KB packet and start audio immediately
+            byte[] firstChunk = new byte[4096];
+            int firstRead = await networkStream.ReadAsync(firstChunk);
+            if (firstRead == 0)
+            {
+                waveOut.Dispose();
+                networkStream.Dispose();
+                ttsResponse.Dispose();
+                request.Dispose();
+                return;
+            }
+
+            buffer.AddSamples(firstChunk, 0, firstRead);
+            waveOut.Play();
+
+            // 5. Dump remaining packets into RAM as fast as they arrive
+            _ = Task.Run(async () =>
+            {
+                byte[] chunk = new byte[4096];
+                int bytesRead;
+                try
+                {
+                    while ((bytesRead = await networkStream.ReadAsync(chunk)) > 0)
                     {
-                        synth.SelectVoice("Microsoft Naayf");
-
-                        synth.SetOutputToWaveFile("AI_TTS.wav");
-                        synth.Speak(FullResponse);
-
-                        synth.SetOutputToNull();
+                        buffer.AddSamples(chunk, 0, bytesRead);
                     }
-                    _Player = new SoundPlayer("AI_TTS.wav");
-                    _Player.Play();
                 }
-                
-
-                if (Messages != null)
+                finally
                 {
-                    await SaveMessagesAsync(_ConfigFilePath);
+                    buffer.ReadFully = false;
+                    networkStream.Dispose();
+                    ttsResponse.Dispose();
+                    request.Dispose();
                 }
-                
-            }
+            });
         }
-
-        private static void AddMessage(string role, string Message)
-        {
-            Messages?.Add(new ChatMessage { Role = role, Content = Message });
-        }
-
-        private static async Task SaveMessagesAsync(string filePath)
-        {
-            _AiConfig!.Messages = Messages;
-            string JsonContent = JsonSerializer.Serialize(_AiConfig);
-            await File.WriteAllTextAsync(filePath, JsonContent);
-        }
-
-        private static async Task<List<ChatMessage>> GetMessagesAsync(string filePath)
-        {
-            List<ChatMessage> messages = new List<ChatMessage>();
-            if (File.Exists(filePath))
-            {
-                string JsonContent = await File.ReadAllTextAsync(filePath);
-                if (!string.IsNullOrWhiteSpace(JsonContent))
-                {
-                    JsonDocument Doc = JsonDocument.Parse(JsonContent);
-                    messages = Doc.RootElement.GetProperty("messages").Deserialize<List<ChatMessage>>() ?? new List<ChatMessage>();
-                }
-            }
-            else
-            {
-                Console.WriteLine("Error: the config file doesn't exist");
-            }
-            return messages;
-        }
-
-        private static async Task SetupAsync()
-        {
-            Console.OutputEncoding = Encoding.UTF8;
-            Console.ForegroundColor = ConsoleColor.White;
-
-            SetupAPIKeyAsync();
-
-            await SetupConfigAsync();
-
-            Messages = await GetMessagesAsync(_ConfigFilePath);
-            AddMessage("system", SystemInstructions);
-        }
-
-        private static void SetupAPIKeyAsync()
-        {
-            _ApiKey = Environment.GetEnvironmentVariable("GROQ_API_KEY");
-            if (string.IsNullOrWhiteSpace(_ApiKey))
-            {
-                Console.WriteLine("GROQ_API_KEY is not set!");
-                Console.ReadKey();
-                return;
-            }
-            _client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", _ApiKey);
-        }
-
-        private static async Task SetupConfigAsync()
-        {
-            string? ConfigJson = await File.ReadAllTextAsync(_ConfigFilePath);
-            if (!string.IsNullOrEmpty(ConfigJson))
-            {
-                _AiConfig = JsonSerializer.Deserialize<AI_Config>(ConfigJson);
-                ConfigJson = null;
-            }
-            else
-            {
-                return;
-            }
-        }
-    }
-
-    public class AI_Config
-    {
-        [JsonPropertyName("name")]
-        public string Name { get; set; } = "سطاح";
-
-        [JsonPropertyName("model")]
-        public string Model { get; set; } = "openai/gpt-oss-120b";
-
-        [JsonPropertyName("tts")]
-        public bool IsTTSEnabled { get; set; } = true;
-
-        [JsonPropertyName("streaming")]
-        public bool Streaming { get; set; } = true;
-
-        [JsonPropertyName("messages")]
-        public List<ChatMessage>? Messages { get; set; }
-    }
-
-    public class ChatMessage
-    {
-        [JsonPropertyName("role")]
-        public string Role { get; set; } = string.Empty;
-
-        [JsonPropertyName("content")]
-        public string Content { get; set; } = string.Empty;
-    }
-
-    public class StreamChunk
-    {
-        [JsonPropertyName("role")]
-        public string? Role { get; set; }
-
-        [JsonPropertyName("content")]
-        public string? Content { get; set; }
-
-        [JsonPropertyName("reasoning")]
-        public string? Reasoning { get; set; }
-
-        [JsonPropertyName("channel")]
-        public string? Channel { get; set; }
     }
 }

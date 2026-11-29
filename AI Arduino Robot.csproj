@@ -18,10 +18,4 @@
     <PackageReference Include="System.Windows.Extensions" Version="9.0.23" />
   </ItemGroup>
 
-  <ItemGroup>
-    <None Update="AI_Config.Json">
-      <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
-    </None>
-  </ItemGroup>
-
 </Project>
